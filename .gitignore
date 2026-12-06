@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# build output
+build/
+dist/
+*.spec
+
+# ffmpeg is NOT part of this repository (installed separately; see README)
+ffmpeg.exe
+ffmpeg
+ffprobe.exe
+ffprobe
+tools/ffmpeg.exe
+
+# footage and conversion results must never be committed (large files)
+*.avi
+*.AVI
+*.mov
+*.mp4
+*.mkv
+*.wav
+
+# per-user settings and editors
+.mdvr2prores.json
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
