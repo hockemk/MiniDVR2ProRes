@@ -4,7 +4,7 @@
 
 *Converts Mini DVR (NTSC) captures — AVI files that hold one video field per frame — into MP4 / ProRes for DaVinci Resolve, keeping every field and the correct 4:3 picture.*
 
-[open-minidvr-50i](https://github.com/eonflux7/open-minidvr-50i) や [GR8DVR](https://github.com/buzco/gr8dvr) のファームで録画した AVI は、1フレームに「1フィールド」(704×240)しか入っていません。そのままでは縦に潰れて見えるうえ、AVIヘッダのフレームレートや長さも正しくありません。このツールは、そうした AVI を正しく組み直します。
+[open-minidvr-50i](https://github.com/eonflux7/open-minidvr-50i) のファームで録画した AVI は、1フレームに「1フィールド」(704×240)しか入っていません。そのままでは縦に潰れて見えるうえ、AVIヘッダのフレームレートや長さも正しくありません。このツールは、そうした AVI を正しく組み直します。
 minidvr-50iでもコンバートツールは配布されていますが、使い勝手に難があります。また、GR8dvrのコンバートツールでは出力映像に色調整やトリミングがされてしまいます。
 以上の理由から、撮影した映像を最良の状態で得るためにこのツールを作成しました。
 
