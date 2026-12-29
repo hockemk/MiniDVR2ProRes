@@ -13,8 +13,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 src = (ROOT / "src" / "mdvr2prores.py").read_text(encoding="utf-8")
 version = re.search(r'__version__\s*=\s*"([^"]+)"', src).group(1)
-short = ".".join(version.split(".")[:2])
-name = f"MiniDVR2ProRes_V{short}"
+# Full version in the name: a short "V1.3" cannot tell 1.3.0/1.3.1/1.3.2 apart,
+# which already caused confusion when several same-named ZIPs were sent.
+name = f"MiniDVR2ProRes_V{version}"
 
 files = {
     "install.bat": ROOT / "installer" / "install.bat",

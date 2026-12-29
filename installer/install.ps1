@@ -1,9 +1,24 @@
 # MiniDVR2ProRes installer (per-user, no administrator rights needed)
 $ErrorActionPreference = 'Stop'
 $AppName = 'MiniDVR2ProRes'
-$Version = '1.2.0'
+$Version = '1.3.5'
 $Src  = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Dest = Join-Path $env:LOCALAPPDATA $AppName
+
+# The release ZIP is flat (mdvr2prores.py next to install.ps1); in the source
+# repository the program lives in ..\src. Accept both layouts.
+function Find-SourceFile($relativePaths) {
+    foreach ($rel in $relativePaths) {
+        $candidate = Join-Path $Src $rel
+        if (Test-Path $candidate) { return $candidate }
+    }
+    return $null
+}
+$ProgramSrc = Find-SourceFile @('mdvr2prores.py', '..\src\mdvr2prores.py')
+if ($ProgramSrc) {
+    $m = Select-String -Path $ProgramSrc -Pattern '__version__\s*=\s*"([^"]+)"' | Select-Object -First 1
+    if ($m) { $Version = $m.Matches[0].Groups[1].Value }
+}
 
 Write-Host ""
 Write-Host "=== $AppName V$Version installer ==="
@@ -44,12 +59,32 @@ if (-not (Test-Py)) {
 Write-Host "[OK] Python found."
 
 # ---------- 2. Copy program files ----------
+# Never skip the program file silently: if it is not found, the previously
+# installed version would stay in place while this installer reports success
+# (that is exactly what happened with a repository-layout package).
+if (-not $ProgramSrc) {
+    Write-Host "[!] mdvr2prores.py was not found next to install.ps1 or in ..\src."
+    Write-Host "    This package is incomplete; nothing was installed."
+    Write-Host "    Download the release ZIP (MiniDVR2ProRes_Vx.y.zip) and run its install.bat."
+    exit 1
+}
 New-Item -ItemType Directory -Force -Path $Dest | Out-Null
-foreach ($f in 'mdvr2prores.py', 'README.txt', 'uninstall.bat', 'uninstall.ps1') {
+Copy-Item $ProgramSrc (Join-Path $Dest 'mdvr2prores.py') -Force
+$readme = Find-SourceFile @('README.txt', 'installer\README.txt')
+if ($readme) { Copy-Item $readme $Dest -Force }
+foreach ($f in 'uninstall.bat', 'uninstall.ps1') {
     $p = Join-Path $Src $f
     if (Test-Path $p) { Copy-Item $p $Dest -Force }
 }
-Write-Host "[OK] Files copied."
+# Verify the installed program really is the one from this package.
+$srcHash  = (Get-FileHash -Path $ProgramSrc -Algorithm SHA256).Hash
+$destHash = (Get-FileHash -Path (Join-Path $Dest 'mdvr2prores.py') -Algorithm SHA256).Hash
+if ($srcHash -ne $destHash) {
+    Write-Host "[!] The copied mdvr2prores.py does not match the package (copy failed)."
+    Write-Host "    Close MiniDVR2ProRes if it is running, then run install.bat again."
+    exit 1
+}
+Write-Host "[OK] Files copied. Installed program version: V$Version (verified)."
 
 # ---------- 3. ffmpeg ----------
 function Test-Ffmpeg($path) {

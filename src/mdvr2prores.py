@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MiniDVR -> ProRes / MP4  V1.2
+MiniDVR -> ProRes / MP4  V1.3.5
 Converts Mini DVR captures made with the open-minidvr-50i / GR8DVR firmware (one video FIELD per
 AVI frame, NTSC) into files for DaVinci Resolve, keeping every field:
   mp4       H.264 960x720 59.94p 4:3  (default; plays in Windows, edits smoothly)
@@ -10,12 +10,13 @@ The picture is trimmed a few pixels all around (4:3 kept) to hide the dark top l
 
   python mdvr2prores.py                      -> GUI
   python mdvr2prores.py clip.AVI [--preset mp4|edit60sq|archive] [--field auto|tff|bff] [--trim 4]
+                                            [--no-destripe] [--destripe-strength 1.0]
                                             -> command line
 """
 import argparse, json, os, queue, re, shutil, struct, subprocess, sys, tempfile, threading
 from pathlib import Path
 
-__version__ = "1.2.0"
+__version__ = "1.3.5"
 
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 CFG_PATH = Path.home() / ".mdvr2prores.json"
@@ -97,24 +98,124 @@ def avi_slot_us(path):
     return None
 
 
-def timing_filters(slot_us):
+def _avi_idx1(f, file_size):
+    """(offset, size) of the idx1 chunk data, found by walking the top-level RIFF chunks
+    (seeking over the movie data, never reading it). Falls back to searching the tail of
+    the file for non-standard layouts. Returns None when there is no idx1."""
+    try:
+        f.seek(0)
+        head = f.read(12)
+        if head[:4] == b"RIFF" and head[8:12] == b"AVI ":
+            pos = 12
+            while pos + 8 <= file_size:
+                f.seek(pos)
+                hdr = f.read(8)
+                if len(hdr) < 8:
+                    break
+                size = struct.unpack_from("<I", hdr, 4)[0]
+                if hdr[:4] == b"idx1":
+                    return pos + 8, min(size, file_size - pos - 8)
+                if size > file_size:            # corrupt chunk size: stop walking
+                    break
+                pos += 8 + size + (size & 1)    # chunks are word-aligned
+    except Exception:
+        pass
+    # Fallback: idx1 sits at the end of the file (a few MB even for hours of fields),
+    # so searching the tail is enough and keeps memory bounded on long captures.
+    tail = min(file_size, 32 * 1024 * 1024)
+    try:
+        f.seek(file_size - tail)
+        d = f.read(tail)
+    except Exception:
+        return None
+    i = d.rfind(b"idx1")
+    if i < 0 or i + 8 > len(d):
+        return None
+    size = struct.unpack_from("<I", d, i + 4)[0]
+    return file_size - tail + i + 8, min(size, len(d) - i - 8)
+
+
+def avi_stalls(path):
+    """[(after_field_count, insert_fields)] for places where the video stalled while audio kept
+    recording. The AVI timestamps do not show such a stall (fields simply resume), so without
+    repair everything after it is out of sync by the stall length. The idx1 interleave does show
+    it: audio chunks keep arriving with almost no video fields between them (measured on a real
+    capture: 6 audio chunks / 3.17 s at one point, after which sync was off by that much; normal
+    chunks run at most ~0.04 s ahead of the fields, so a chunk running >0.12 s ahead is a stall).
+    insert_fields is even, so top/bottom parity is preserved when the gap is filled by repeating
+    the last field. Only the header and the idx1 chunk are read, so multi-GB captures are fine.
+    Returns [] when there is no idx1 or no stall."""
+    try:
+        file_size = Path(path).stat().st_size
+        with open(path, "rb") as f:
+            head = f.read(min(file_size, 262144))
+            # audio byte rate from the auds stream format (WAVEFORMATEX: rate, byte rate, ...)
+            byte_rate = None
+            i = head.find(b"auds")
+            if i >= 0:
+                j = head.find(b"strf", i)
+                if j >= 0 and j + 24 <= len(head):
+                    byte_rate = struct.unpack_from("<I", head, j + 8 + 8)[0] or None
+            found = _avi_idx1(f, file_size) if byte_rate else None
+            if not found:
+                return []
+            offset, size = found
+            f.seek(offset)
+            d = f.read(size)
+    except Exception:
+        return []
+    field_sec = SLOT_US_NTSC / 1e6
+    stalls, vcount, prev_v, prev_a, cur = [], 0, 0, 0.0, None
+    for p in range(0, len(d) - 15, 16):
+        cid, _flags, _off, sz = d[p:p + 4], *struct.unpack_from("<III", d, p + 4)
+        if cid[:2] == b"00":
+            vcount += 1
+        elif cid[:2] == b"01":
+            a_sec = prev_a + sz / byte_rate
+            excess = (a_sec - prev_a) - (vcount - prev_v) * field_sec
+            if excess > 0.12:                      # audio ran well ahead of the fields
+                if cur is None:
+                    cur = [vcount, 0.0]
+                cur[1] += excess
+            elif cur is not None:
+                stalls.append(cur)
+                cur = None
+            prev_v, prev_a = vcount, a_sec
+    if cur is not None:
+        stalls.append(cur)
+    out = []
+    for after, excess in stalls:
+        n = int(round(excess / field_sec / 2)) * 2
+        # >=12 fields (0.2 s): shorter excesses are interleave jitter, longer ones are
+        # audible lip-sync error. A "stall" after the last field is just trailing audio.
+        if n >= 12 and after < vcount:
+            out.append((after, n))
+    return out
+
+
+def timing_filters(slot_us, stalls=()):
     """Put every field on the true NTSC 59.94 Hz grid, in a 1-microsecond timebase.
     (The AVI timebase is ~65 ms; computing new timestamps in it rounds them and duplicates fields.)
     Fields the firmware dropped are filled with a copy of the previous one, so that the
-    top/bottom alternation stays correct for the whole clip."""
+    top/bottom alternation stays correct for the whole clip. A video stall (see avi_stalls) is
+    repaired the same way: fields after it are shifted later by the stall length and the fps
+    filter fills the gap with copies of the last field before the stall (a freeze), which puts
+    picture and sound back in sync."""
     if slot_us:
         c = SLOT_US_NTSC / slot_us
-        return ["settb=1/1000000", f"setpts=PTS*{c:.12f}", f"fps={NTSC_FIELD}:round=near"]
+        shift = "".join(rf"+if(gte(PTS/{slot_us:.3f}\,{after})\,{n * SLOT_US_NTSC:.1f}\,0)"
+                        for after, n in stalls)
+        return ["settb=1/1000000", f"setpts=PTS*{c:.12f}{shift}", f"fps={NTSC_FIELD}:round=near"]
     return ["settb=1/1000000", f"setpts=N*{SLOT_US_NTSC:.6f}"]        # header unreadable: no gap info
 
 
-def detect_field_order(ffmpeg, src, slot_us, start=10, count=90):
+def detect_field_order(ffmpeg, src, slot_us, start=10, count=90, stalls=()):
     """Find which parity the even field slots have, from the picture itself.
     A bottom field is sampled half a line below the top field. For two consecutive fields of the
     same scene we test both 'second field is half a line lower' and 'half a line higher'.
     Returns (field, note) with field 'tff' (even slots are top) or 'bff'."""
     W, H = 88, 240
-    vf = ",".join(timing_filters(slot_us) + [f"select=between(n\\,{start}\\,{start + count - 1})",
+    vf = ",".join(timing_filters(slot_us, stalls) + [f"select=between(n\\,{start}\\,{start + count - 1})",
                                              f"scale={W}:{H}:flags=area", "format=gray"])
     try:
         r = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(src), "-an", "-vf", vf,
@@ -162,13 +263,73 @@ def trim_px(trim):
     return v, h
 
 
-def build_vf(preset, field="tff", fix_rate=True, slot_us=None, trim=DEFAULT_TRIM):
+# ------------------------------------------------------------------ destripe
+# Diagonal stripe noise measured on real Mini DVR captures (two clips, same rig):
+#   * a herringbone interference tone at fx=0.0948 cycles/pixel (~66.8 cycles/line,
+#     period ~10.5 px), spread over fy=+/-0.22 because the source is not locked to
+#     horizontal sync (its phase drifts field to field), amplitude ~3-5 luma levels;
+#   * NTSC colour-subcarrier leakage into luma at fx=0.2656 (187 cycles/line,
+#     period ~3.8 px), fy=0, amplitude ~1 level.
+# Both live in luma only, so the notch is applied to Y only, per field, BEFORE
+# weaving/scaling (afterwards the stripes moire and spread across frequencies).
+# ffmpeg's fftfilt does the FFT, so no extra dependency is needed. In fftfilt
+# expressions X/Y are coordinates in the (padded, complex-interleaved) FFT array,
+# so the normalised frequency is min(X, 2*WS-X)/(2*WS) -- verified empirically
+# against numpy FFT measurements on the real captures.
+# (fx, fy, sigma_x, sigma_y) in cycles/pixel. The diagonal interference spreads
+# over fy ~ 0.12-0.36, so cover it with several narrow notches instead of one
+# long one: a single sigma_y=0.25 notch also cut ~half the energy at fy=0,
+# which is where vertical edges live, and their contours rang horizontally
+# (step-edge ripple max 4.4 levels -> 1.0, stripe residual 0.39/0.89 ->
+# 0.57/1.09 on the two samples, from 3.4/5.2 untreated). The subcarrier is a
+# single coherent tone, so its notch can be much narrower in fx (0.003),
+# which likewise cuts its edge ringing without leaving more of it behind.
+DESTRIPE_NOTCHES = (
+    (0.0948, 0.12, 0.008, 0.06),    # diagonal interference, fy spread covered
+    (0.0948, 0.18, 0.008, 0.06),    # by five narrow notches
+    (0.0948, 0.24, 0.008, 0.06),
+    (0.0948, 0.30, 0.008, 0.06),
+    (0.0948, 0.36, 0.008, 0.06),
+    (0.2656, 0.00, 0.002, 0.03),    # colour subcarrier leakage (narrow in fx)
+)
+DEFAULT_DESTRIPE = 1.0        # strength 0..1 (0 = off)
+
+
+def destripe_filter(strength=DEFAULT_DESTRIPE):
+    """Filter graph that notches the stripe frequencies out of luma, or None
+    when strength is 0.
+
+    The notch correction is attenuated near strong edges (Sobel mask, blurred):
+    ringing lives next to high-contrast contours, while the stripes are just as
+    visible in flat areas, so blending the original back in near edges trades a
+    little stripe residue there for much cleaner contours. Chroma is untouched
+    either way (weight_U=weight_V=1, and the mask merge blends identical chroma).
+    """
+    if not strength:
+        return None
+    fx = "min(X,2*WS-X)/(2*WS)"
+    fy = "min(Y,2*HS-Y)/(2*HS)"
+    weight = "*".join(
+        f"(1-{strength:g}*exp(-pow(({fx}-{cx})/{sx},2))*exp(-pow(({fy}-{cy})/{sy},2)))"
+        for cx, cy, sx, sy in DESTRIPE_NOTCHES)
+    notch = f"fftfilt=weight_Y='{weight}':weight_U=1:weight_V=1"
+    return (f"split=3[ds_orig][ds_in][ds_mask_in];[ds_in]{notch}[ds_out];"
+            "[ds_mask_in]format=gray,sobel=planes=1,gblur=sigma=5,"
+            "lut=y='clip(val*0.5,0,255)',format=yuv420p[ds_mask];"
+            "[ds_out][ds_orig][ds_mask]maskedmerge")
+
+
+def build_vf(preset, field="tff", fix_rate=True, slot_us=None, trim=DEFAULT_TRIM,
+             destripe=DEFAULT_DESTRIPE, stalls=()):
     """Each AVI frame is ONE field (704x240); two consecutive fields make one frame."""
     ch = []
     if fix_rate:
-        ch += timing_filters(slot_us)
+        ch += timing_filters(slot_us, stalls)
     # JPEG is full range 4:2:0 per field. Convert to 10-bit 4:2:2 limited range BEFORE weaving,
     # so each field's chroma is upsampled within its own field (no chroma bleed between fields).
+    ds = destripe_filter(destripe)
+    if ds:
+        ch.append(ds)          # per field, before weaving: stripes are still narrowband here
     ch.append("scale=out_range=tv:flags=accurate_rnd+full_chroma_int")
     ch.append("format=yuv422p10le")
     v, h = trim_px(trim)
@@ -192,12 +353,13 @@ COLOR_TAGS = ["-colorspace", "smpte170m", "-color_primaries", "smpte170m",
 
 
 def build_cmd(ffmpeg, src, dst, preset="archive", field="tff", fix_rate=True, profile=3,
-              audio=True, slot_us=None, progress=True, trim=DEFAULT_TRIM):
+              audio=True, slot_us=None, progress=True, trim=DEFAULT_TRIM,
+              destripe=DEFAULT_DESTRIPE, stalls=()):
     """ProRes (.mov) for DaVinci Resolve."""
     cmd = [ffmpeg, "-hide_banner", "-y", "-loglevel", "error"]
     if progress:
         cmd += ["-progress", "pipe:1", "-nostats"]
-    cmd += ["-i", str(src), "-vf", build_vf(preset, field, fix_rate, slot_us, trim)]
+    cmd += ["-i", str(src), "-vf", build_vf(preset, field, fix_rate, slot_us, trim, destripe, stalls)]
     if fix_rate:
         cmd += ["-r", "30000/1001" if preset == "archive" else NTSC_FIELD]
     if preset == "archive":
@@ -213,7 +375,8 @@ def build_cmd(ffmpeg, src, dst, preset="archive", field="tff", fix_rate=True, pr
 
 
 def build_mp4_cmd(ffmpeg, src, dst, field="tff", fix_rate=True, slot_us=None, seconds=0,
-                  audio=True, progress=True, trim=DEFAULT_TRIM, crf=DEFAULT_CRF):
+                  audio=True, progress=True, trim=DEFAULT_TRIM, crf=DEFAULT_CRF,
+                  destripe=DEFAULT_DESTRIPE, stalls=()):
     """H.264 MP4, 960x720, 59.94p, 4:3. Windows plays it and makes thumbnails; Resolve edits it smoothly."""
     cmd = [ffmpeg, "-hide_banner", "-y", "-loglevel", "error"]
     if progress:
@@ -221,7 +384,7 @@ def build_mp4_cmd(ffmpeg, src, dst, field="tff", fix_rate=True, slot_us=None, se
     cmd += ["-i", str(src)]
     if seconds:
         cmd += ["-t", str(seconds)]
-    cmd += ["-vf", build_vf("mp4", field, fix_rate, slot_us, trim) + ",scale=out_range=tv,format=yuv420p"]
+    cmd += ["-vf", build_vf("mp4", field, fix_rate, slot_us, trim, destripe, stalls) + ",scale=out_range=tv,format=yuv420p"]
     if fix_rate:
         cmd += ["-r", NTSC_FIELD]
     cmd += ["-c:v", "libx264", "-preset", "medium", "-crf", str(crf), "-profile:v", "high", "-level", "4.1",
@@ -272,7 +435,8 @@ def run_ffmpeg(cmd, total_sec, on_progress=None, proc_holder=None):
 
 def convert_one(ff, src, o, say=None, on_progress=None, holder=None, on_result=None):
     """Whole job for one AVI: detect field order, then write the planned output files.
-    o: dict(preset, field('auto'|'tff'|'bff'), fix_rate, profile, audio, proxy, out_dir, trim, crf)
+    o: dict(preset, field('auto'|'tff'|'bff'), fix_rate, profile, audio, proxy, out_dir, trim, crf,
+            destripe)  -- destripe is the stripe-removal strength 0..1 (default 1.0, 0 = off)
     on_result(kind, path, state, note) is called with state 'waiting' | 'working' | 'ok' | 'fail'.
     Returns True if every file was written."""
     say = say or (lambda s: None)
@@ -282,12 +446,16 @@ def convert_one(ff, src, o, say=None, on_progress=None, holder=None, on_result=N
     for kind, path in outs:
         on_result(kind, path, "waiting", "")
     slot_us = avi_slot_us(src)
+    stalls = avi_stalls(src) if o["fix_rate"] and slot_us else []
+    for after, n in stalls:
+        say(f"映像が止まっていた箇所を検出({after}フィールド目付近、約{n * SLOT_US_NTSC / 1e6:.1f}秒)。"
+            "静止画で補って音声と同期させます")
     if o["fix_rate"] and not slot_us:
         say("AVIヘッダを読めませんでした(欠落フィールドの補正は行いません)")
     field, note = o["field"], ""
     if field == "auto":
         say("フィールド順を判定中…")
-        field, detail = detect_field_order(ff, src, slot_us)
+        field, detail = detect_field_order(ff, src, slot_us, stalls=stalls)
         say(detail)
         note = f"{field} (自動判定)"
     else:
@@ -300,10 +468,10 @@ def convert_one(ff, src, o, say=None, on_progress=None, holder=None, on_result=N
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         if kind == "ProRes":
             cmd = build_cmd(ff, src, path, o["preset"], field, o["fix_rate"], o["profile"], o["audio"],
-                            slot_us, True, o["trim"])
+                            slot_us, True, o["trim"], o.get("destripe", DEFAULT_DESTRIPE), stalls)
         else:
             cmd = build_mp4_cmd(ff, src, path, field, o["fix_rate"], slot_us, 0, o["audio"], True,
-                                o["trim"], o["crf"])
+                                o["trim"], o["crf"], o.get("destripe", DEFAULT_DESTRIPE), stalls)
         ok, tail = run_ffmpeg(cmd, total, lambda f, lo=lo, hi=hi: on_progress(lo + f * (hi - lo)), holder)
         if not ok:
             on_result(kind, path, "fail", tail.splitlines()[-1] if tail else "ffmpeg エラー")
@@ -346,6 +514,10 @@ def cli(argv):
     ap.add_argument("--no-rate-fix", action="store_true")
     ap.add_argument("--profile", default="422 HQ", choices=list(PROFILES))
     ap.add_argument("--no-audio", action="store_true")
+    ap.add_argument("--no-destripe", action="store_true",
+                    help="斜め縞ノイズ除去を無効にする")
+    ap.add_argument("--destripe-strength", type=float, default=DEFAULT_DESTRIPE,
+                    help="縞ノイズ除去の強さ 0..1 (既定 1.0)")
     ap.add_argument("--with-mp4", action="store_true", help="ProRes presets: also make the MP4")
     ap.add_argument("--out-dir")
     ap.add_argument("--ffmpeg")
@@ -354,8 +526,11 @@ def cli(argv):
     ff = find_ffmpeg(a.ffmpeg)
     if not ff:
         sys.exit("ffmpeg not found. Put ffmpeg.exe next to this program or pass --ffmpeg.")
+    if not 0.0 <= a.destripe_strength <= 1.0:
+        sys.exit("--destripe-strength は 0..1 で指定してください")
     o = dict(preset=a.preset, field=a.field, fix_rate=not a.no_rate_fix, profile=PROFILES[a.profile],
-             audio=not a.no_audio, proxy=a.with_mp4, out_dir=a.out_dir, trim=a.trim, crf=a.crf)
+             audio=not a.no_audio, proxy=a.with_mp4, out_dir=a.out_dir, trim=a.trim, crf=a.crf,
+             destripe=0.0 if a.no_destripe else a.destripe_strength)
     results = []
     for src in a.inputs:
         print(src)
@@ -471,14 +646,20 @@ def gui():
                     ).grid(row=5, column=0, columnspan=5, sticky="w")
     aud = tk.BooleanVar(value=cfg.get("audio", True))
     ttk.Checkbutton(of, text="音声を含める", variable=aud).grid(row=6, column=0, columnspan=5, sticky="w")
+    ds_on = tk.BooleanVar(value=cfg.get("destripe_on", True))
+    ttk.Checkbutton(of, text="斜め縞ノイズを除去する", variable=ds_on).grid(row=7, column=0, columnspan=2, sticky="w")
+    ttk.Label(of, text="強さ(%)").grid(row=7, column=2, sticky="e")
+    ds_pct = tk.IntVar(value=int(cfg.get("destripe_pct", 100)))
+    tk.Spinbox(of, from_=10, to=100, increment=10, width=4, textvariable=ds_pct).grid(row=7, column=3, sticky="w")
+    ttk.Label(of, text="干渉縞と色副搬送波の漏れを消します", foreground="#666").grid(row=7, column=4, sticky="w")
     outdir = tk.StringVar(value=cfg.get("outdir", ""))
-    ttk.Label(of, text="保存先(空欄=元と同じ場所)").grid(row=7, column=0, columnspan=2, sticky="w")
-    ttk.Entry(of, textvariable=outdir, width=44).grid(row=7, column=2, columnspan=2, sticky="ew")
+    ttk.Label(of, text="保存先(空欄=元と同じ場所)").grid(row=8, column=0, columnspan=2, sticky="w")
+    ttk.Entry(of, textvariable=outdir, width=44).grid(row=8, column=2, columnspan=2, sticky="ew")
     ttk.Button(of, text="選択…", command=lambda: outdir.set(filedialog.askdirectory() or outdir.get())
-               ).grid(row=7, column=4)
+                ).grid(row=8, column=4)
     openafter = tk.BooleanVar(value=cfg.get("openafter", False))
     ttk.Checkbutton(of, text="完了したら出力フォルダを開く", variable=openafter
-                    ).grid(row=8, column=0, columnspan=5, sticky="w")
+                    ).grid(row=9, column=0, columnspan=5, sticky="w")
     of.columnconfigure(3, weight=1)
 
     # ---- run controls
@@ -533,12 +714,14 @@ def gui():
     def options():
         return dict(preset=names[pc.get()], field=field.get(), fix_rate=fix.get(), profile=PROFILES[prof.get()],
                     audio=aud.get(), proxy=prx.get(), out_dir=outdir.get() or None,
-                    trim=int(trim.get()), crf=int(crf.get()))
+                    trim=int(trim.get()), crf=int(crf.get()),
+                    destripe=(int(ds_pct.get()) / 100.0 if ds_on.get() else 0.0))
 
     def save_cfg():
         cfg.update(preset3=names[pc.get()], profile=prof.get(), field2=field.get(), fix=fix.get(),
                    audio=aud.get(), proxy=prx.get(), outdir=outdir.get(), ffmpeg=ff,
-                   trim=int(trim.get()), crf=int(crf.get()), openafter=openafter.get())
+                   trim=int(trim.get()), crf=int(crf.get()), openafter=openafter.get(),
+                   destripe_on=ds_on.get(), destripe_pct=int(ds_pct.get()))
         try:
             CFG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception:
@@ -550,13 +733,15 @@ def gui():
             src = items[0]
             q.put(("status", "3秒テストを作成中…"))
             slot_us = avi_slot_us(src)
+            stalls = avi_stalls(src) if o["fix_rate"] and slot_us else []
             fld = o["field"]
             if fld == "auto":
-                fld, note = detect_field_order(ff, src, slot_us)
+                fld, note = detect_field_order(ff, src, slot_us, stalls=stalls)
                 q.put(("status", note))
             dst = Path(tempfile.gettempdir()) / f"mdvr_test_{Path(src).stem}.mp4"
             ok, tail = run_ffmpeg(build_mp4_cmd(ff, src, dst, fld, o["fix_rate"], slot_us, 3, False, True,
-                                                o["trim"], o["crf"]), 3, lambda f: q.put(("prog", f)), holder)
+                                                o["trim"], o["crf"], o.get("destripe", DEFAULT_DESTRIPE), stalls),
+                                  3, lambda f: q.put(("prog", f)), holder)
             q.put(("done_test", "テスト動画を作りました(再生します)" if ok else f"失敗\n{tail}", str(dst) if ok else None))
             return
         for n, src in enumerate(items, 1):
